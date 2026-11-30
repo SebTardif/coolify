@@ -55,6 +55,8 @@ final class StaticSiteArchive
 
     private const S3_UPLOAD_URL_MINUTES = 60;
 
+    private static ?string $lastFileWarning = null;
+
     private function __construct(
         public readonly string $sha,
         public readonly bool $isGzip,
@@ -531,6 +533,112 @@ final class StaticSiteArchive
     }
 
     /**
+     * Moves a staged archive to the deployment archive path and returns its site version.
+     *
+     * rename() across the storage/app/applications bind mount fails with EXDEV, so that case copies
+     * onto the destination filesystem and then renames within it.
+     *
+     * @throws ValidationException
+     */
+    private static function moveStagedArchive(string $from, string $to): string
+    {
+        $handle = fopen($from, 'rb');
+        if ($handle === false) {
+            self::fail('The archive cannot be read. Upload the archive again.', 'upload_id');
+        }
+        if (! flock($handle, LOCK_EX | LOCK_NB)) {
+            fclose($handle);
+            self::fail('The upload is already being published. Upload the archive again.', 'upload_id');
+        }
+        try {
+            if (! is_file($from)) {
+                self::fail('The upload was not found or has expired. Upload the archive again.', 'upload_id');
+            }
+            $hash = self::withoutFileWarnings(fn () => hash_file('sha256', $from));
+            if (! is_string($hash) || $hash === '') {
+                self::fail('The archive cannot be read. Upload the archive again.', 'upload_id');
+            }
+            $directory = dirname($to);
+            $created = self::withoutFileWarnings(fn () => mkdir($directory, 0775, true));
+            if (! is_dir($directory) && $created !== true) {
+                self::fail('The upload cannot be stored. Upload the archive again.', 'upload_id');
+            }
+            $renamed = self::withoutFileWarnings(fn () => rename($from, $to));
+            if ($renamed === true) {
+                return substr($hash, 0, 40);
+            }
+            if (! self::isCrossDeviceFailure(self::$lastFileWarning)) {
+                self::fail('The upload cannot be stored. Upload the archive again.', 'upload_id');
+            }
+            self::copyOntoDestination($from, $to, (int) filesize($from));
+
+            return substr($hash, 0, 40);
+        } finally {
+            flock($handle, LOCK_UN);
+            fclose($handle);
+        }
+    }
+
+    /**
+     * Copies onto the destination filesystem, then renames within that filesystem.
+     * A failed copy does not leave a partial file at $to, and the staged upload stays until the copy is stored.
+     *
+     * @throws ValidationException
+     */
+    private static function copyOntoDestination(string $from, string $to, int $size): void
+    {
+        $temporary = tempnam(dirname($to), 'arc');
+        if ($temporary === false) {
+            self::fail('The upload cannot be stored. Upload the archive again.', 'upload_id');
+        }
+        $copied = self::withoutFileWarnings(fn () => copy($from, $temporary));
+        if ($copied !== true || filesize($temporary) !== $size) {
+            self::withoutFileWarnings(fn () => unlink($temporary));
+            self::fail('The upload cannot be stored. Upload the archive again.', 'upload_id');
+        }
+        $renamed = self::withoutFileWarnings(fn () => rename($temporary, $to));
+        if ($renamed !== true) {
+            self::withoutFileWarnings(fn () => unlink($temporary));
+            self::fail('The upload cannot be stored. Upload the archive again.', 'upload_id');
+        }
+        $removed = self::withoutFileWarnings(fn () => unlink($from));
+        if ($removed !== true && is_file($from)) {
+            self::withoutFileWarnings(fn () => unlink($to));
+            self::fail('The upload cannot be stored. Upload the archive again.', 'upload_id');
+        }
+    }
+
+    private static function isCrossDeviceFailure(?string $warning): bool
+    {
+        if ($warning === null) {
+            return false;
+        }
+
+        return str_contains($warning, 'Invalid cross-device link')
+            || str_contains($warning, 'EXDEV')
+            || str_contains($warning, 'different disk');
+    }
+
+    /**
+     * Runs a filesystem call without turning its warning into an exception.
+     * The warning text is kept so a cross-device rename can fall back to a copy.
+     */
+    private static function withoutFileWarnings(callable $callback): mixed
+    {
+        self::$lastFileWarning = null;
+        set_error_handler(function (int $severity, string $message, string $file = '', int $line = 0): bool {
+            self::$lastFileWarning = $message;
+
+            return true;
+        });
+        try {
+            return $callback();
+        } finally {
+            restore_error_handler();
+        }
+    }
+
+    /**
      * Moves a staged upload to the archive of a new deployment and queues the deployment, which builds the image
      * from it. A queued deployment makes the archive the current site version.
      *
@@ -546,10 +654,7 @@ final class StaticSiteArchive
         $target = self::deploymentArchive($application, $deploymentUuid);
         Storage::makeDirectory(self::storageDirectory($application));
         if (Storage::exists($staged)) {
-            $sha = substr(hash_file('sha256', Storage::path($staged)), 0, 40);
-            if (! rename(Storage::path($staged), Storage::path($target))) {
-                self::fail('The upload cannot be stored. Upload the archive again.', 'upload_id');
-            }
+            $sha = self::moveStagedArchive(Storage::path($staged), Storage::path($target));
             Storage::deleteDirectory($directory);
         } elseif (Storage::exists("{$directory}/s3.json")) {
             $reference = self::inspectStagedS3Upload($teamId, $directory);
